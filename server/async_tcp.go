@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/mannatkathuria/redis/config"
 	"github.com/mannatkathuria/redis/core"
@@ -267,6 +268,9 @@ func closeClient(epfd int, c *Client, clients map[int]*Client) {
 }
 
 func RunAsyncTCPServer() {
+
+	stopCleanup := core.StartCleanup(time.Second)
+	defer stopCleanup()
 
 	listener, err := createListener()
 	if err != nil {
