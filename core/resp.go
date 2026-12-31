@@ -3,165 +3,135 @@ package core
 import (
 	"errors"
 	"fmt"
+	"strconv"
 )
 
-func readSimpleString(data []byte) (string, int, error) {
-
-	pos := 1
-
-	for ; data[pos] != '\r'; pos++ {
-	}
-
-	return string(data[1:pos]), pos + 2, nil
-
-}
-
-func readError(data []byte) (string, int, error) {
-	return readSimpleString(data)
-}
-
-func readLength(data []byte) (int, int) {
-
-	pos, length := 0, 0
-
-	for pos = range data {
-		b := data[pos]
-
-		if !(b >= '0' && b <= '9') {
-			return length, pos + 2
+func findCRLF(b []byte, start int) (int, error) {
+	for i := start; i+1 < len(b); i++ {
+		if b[i] == '\r' && b[i+1] == '\n' {
+			return i, nil
 		}
-
-		length = length*10 + int(b-'0')
 	}
-
-	return 0, 0
+	return 0, ErrNeedMoreData
 }
-
-func readBulkString(data []byte) (string, int, error) {
-
-	pos := 1
-
-	length, delta := readLength(data[pos:])
-	pos += delta
-
-	return string(data[pos : pos+length]), pos + length + 2, nil
-}
-
-// func readInt64(data []byte) (int64, int, error) {
-
-// 	pos := 1
-// 	var value int64 = 0
-
-// 	for ; data[pos] != '\r'; pos++ {
-// 		value = value*10 + int64(data[pos]-'0')
-// 	}
-
-// 	return value, pos + 2, nil
-// }
-
-func readInt64(data []byte) (int64, int, error) {
-
-	pos := 1
-	sign := int64(1)
-	value := int64(0)
-
-	if data[pos] == '-' {
-		sign = -1
-		pos++
+func readSimpleString(b []byte) (string, int, error) {
+	end, e := findCRLF(b, 1)
+	if e != nil {
+		return "", 0, e
 	}
-
-	for ; data[pos] != '\r'; pos++ {
-		value = value*10 + int64(data[pos]-'0')
-	}
-
-	return value * sign, pos + 2, nil
+	return string(b[1:end]), end + 2, nil
 }
-
-func readArr(data []byte) (interface{}, int, error) {
-
-	pos := 1
-
-	count, delta := readLength(data[pos:])
-	pos += delta
-
-	var elems []interface{} = make([]interface{}, count)
-
-	for i := range elems {
-		elem, delta, err := DecodeOne(data[pos:])
-
-		if err != nil {
-			return nil, 0, err
+func readError(b []byte) (string, int, error) { return readSimpleString(b) }
+func readInt64(b []byte) (int64, int, error) {
+	end, e := findCRLF(b, 1)
+	if e != nil {
+		return 0, 0, e
+	}
+	n, e := strconv.ParseInt(string(b[1:end]), 10, 64)
+	if e != nil {
+		return 0, 0, fmt.Errorf("invalid RESP integer: %w", e)
+	}
+	return n, end + 2, nil
+}
+func readBulkString(b []byte) (interface{}, int, error) {
+	end, e := findCRLF(b, 1)
+	if e != nil {
+		return nil, 0, e
+	}
+	n, e := strconv.ParseInt(string(b[1:end]), 10, 64)
+	if e != nil || n < -1 {
+		return nil, 0, errors.New("invalid RESP bulk length")
+	}
+	pos := end + 2
+	if n == -1 {
+		return nil, pos, nil
+	}
+	if n > int64(len(b)-pos-2) {
+		return nil, 0, ErrNeedMoreData
+	}
+	sz := int(n)
+	if b[pos+sz] != '\r' || b[pos+sz+1] != '\n' {
+		return nil, 0, errors.New("invalid bulk string terminator")
+	}
+	return string(b[pos : pos+sz]), pos + sz + 2, nil
+}
+func readArr(b []byte) (interface{}, int, error) {
+	end, e := findCRLF(b, 1)
+	if e != nil {
+		return nil, 0, e
+	}
+	n, e := strconv.ParseInt(string(b[1:end]), 10, 64)
+	if e != nil || n < -1 || n > 1_000_000 {
+		return nil, 0, errors.New("invalid RESP array length")
+	}
+	pos := end + 2
+	if n == -1 {
+		return nil, pos, nil
+	}
+	a := make([]interface{}, int(n))
+	for i := range a {
+		v, used, e := DecodeOne(b[pos:])
+		if e != nil {
+			return nil, 0, e
 		}
-
-		elems[i] = elem
-		pos += delta
+		a[i] = v
+		pos += used
 	}
-
-	return elems, pos, nil
-
+	return a, pos, nil
 }
-
-func DecodeOne(data []byte) (interface{}, int, error) {
-
-	if len(data) == 0 {
-		return nil, 0, errors.New("no data")
+func DecodeOne(b []byte) (interface{}, int, error) {
+	if len(b) == 0 {
+		return nil, 0, ErrNeedMoreData
 	}
-
-	switch data[0] {
-
+	switch b[0] {
 	case '+':
-		return readSimpleString(data)
+		return readSimpleString(b)
 	case '-':
-		return readError(data)
-	case '$':
-		return readBulkString(data)
+		return readError(b)
 	case ':':
-		return readInt64(data)
+		return readInt64(b)
+	case '$':
+		return readBulkString(b)
 	case '*':
-		return readArr(data)
-
+		return readArr(b)
+	default:
+		return nil, 0, errors.New("unknown RESP data type")
 	}
-
-	return nil, 0, errors.New("unknown RESP data type")
-
 }
-
-func Decode(data []byte) (interface{}, error) {
-
-	if len(data) == 0 {
-		return nil, errors.New("no data")
+func Decode(b []byte) (interface{}, error) { v, _, e := DecodeOne(b); return v, e }
+func DecodeArrayString(b []byte) ([]string, error) {
+	v, n, e := DecodeOne(b)
+	if e != nil {
+		return nil, e
 	}
-
-	value, _, err := DecodeOne(data)
-	return value, err
-}
-
-func DecodeArrayString(data []byte) ([]string, error) {
-
-	value, err := Decode(data)
-	if err != nil {
-		return nil, err
+	if n != len(b) {
+		return nil, errors.New("trailing RESP data")
 	}
-
-	ts := value.([]interface{})
-	tokens := make([]string, len(ts))
-
-	for i := range tokens {
-		tokens[i] = ts[i].(string)
+	a, ok := v.([]interface{})
+	if !ok {
+		return nil, errors.New("expected RESP array")
 	}
-
-	return tokens, nil
-}
-
-func Encode(value interface{}, isSimple bool) []byte {
-
-	switch v := value.(type) {
-	case string:
-		if isSimple {
-			return []byte(fmt.Sprintf("+%s\r\n", v))
+	out := make([]string, len(a))
+	for i, x := range a {
+		s, ok := x.(string)
+		if !ok {
+			return nil, fmt.Errorf("array element %d is not a bulk string", i)
 		}
-		return []byte(fmt.Sprintf("$%d\r\n%s\r\n", len(v), v))
+		out[i] = s
 	}
-
-	return []byte{}
+	return out, nil
+}
+func Encode(v interface{}, simple bool) []byte {
+	switch x := v.(type) {
+	case string:
+		if simple {
+			return []byte(fmt.Sprintf("+%s\r\n", x))
+		}
+		return []byte(fmt.Sprintf("$%d\r\n%s\r\n", len(x), x))
+	case int:
+		return []byte(fmt.Sprintf(":%d\r\n", x))
+	case int64:
+		return []byte(fmt.Sprintf(":%d\r\n", x))
+	}
+	return nil
 }

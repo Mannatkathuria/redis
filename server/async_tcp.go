@@ -4,361 +4,229 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"github.com/mannatkathuria/redis/config"
+	"github.com/mannatkathuria/redis/core"
 	"log"
 	"net"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
-
-	"github.com/mannatkathuria/redis/config"
-	"github.com/mannatkathuria/redis/core"
 )
 
 type Client struct {
-	fd  int
-	in  []byte
-	out []byte
+	fd      int
+	in, out []byte
 }
 
 func createListener() (int, error) {
-
 	ip := net.ParseIP(config.Host).To4()
 	if ip == nil {
-		return -1, fmt.Errorf("epoll server currently supports IPv4 only")
+		return -1, errors.New("epoll server supports IPv4 addresses only")
 	}
-
-	fd, err := syscall.Socket(
-		syscall.AF_INET,
-		syscall.SOCK_STREAM|syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC,
-		0,
-	)
-	if err != nil {
-		return -1, err
+	fd, e := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC, 0)
+	if e != nil {
+		return -1, e
 	}
-
-	addr := &syscall.SockaddrInet4{
-		Port: config.Port,
+	fail := func(err error) (int, error) { syscall.Close(fd); return -1, err }
+	if e = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1); e != nil {
+		return fail(e)
 	}
-
-	copy(addr.Addr[:], ip)
-
-	if err := syscall.SetsockoptInt(
-		fd,
-		syscall.SOL_SOCKET,
-		syscall.SO_REUSEADDR,
-		1,
-	); err != nil {
-		syscall.Close(fd)
-		return -1, err
+	a := &syscall.SockaddrInet4{Port: config.Port}
+	copy(a.Addr[:], ip)
+	if e = syscall.Bind(fd, a); e != nil {
+		return fail(e)
 	}
-
-	if err := syscall.Bind(fd, addr); err != nil {
-		syscall.Close(fd)
-		return -1, err
+	if e = syscall.Listen(fd, 256); e != nil {
+		return fail(e)
 	}
-
-	if err := syscall.Listen(fd, 128); err != nil {
-		syscall.Close(fd)
-		return -1, err
-	}
-
 	return fd, nil
 }
-
-func addEpoll(epfd, fd int, events uint32) error {
-
-	event := &syscall.EpollEvent{
-		Events: events,
-		Fd:     int32(fd),
+func ctl(epfd, op, fd int, events uint32) error {
+	if op == syscall.EPOLL_CTL_DEL {
+		return syscall.EpollCtl(epfd, op, fd, nil)
 	}
-
-	return syscall.EpollCtl(epfd, syscall.EPOLL_CTL_ADD, fd, event)
+	return syscall.EpollCtl(epfd, op, fd, &syscall.EpollEvent{Events: events, Fd: int32(fd)})
 }
-
-func modifyEpoll(epfd int, c *Client) error {
-
-	events := uint32(syscall.EPOLLIN | syscall.EPOLLRDHUP)
-
+func updateClient(epfd int, c *Client) error {
+	ev := uint32(syscall.EPOLLIN | syscall.EPOLLRDHUP)
 	if len(c.out) > 0 {
-		events |= syscall.EPOLLOUT
+		ev |= syscall.EPOLLOUT
 	}
-
-	event := &syscall.EpollEvent{
-		Events: events,
-		Fd:     int32(c.fd),
-	}
-
-	return syscall.EpollCtl(epfd, syscall.EPOLL_CTL_MOD, c.fd, event)
+	return ctl(epfd, syscall.EPOLL_CTL_MOD, c.fd, ev)
 }
-
 func acceptClients(epfd, listener int, clients map[int]*Client) error {
-
 	for {
-
-		fd, _, err := syscall.Accept4(
-			listener,
-			syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC,
-		)
-
-		if err == syscall.EAGAIN || err == syscall.EWOULDBLOCK {
-			return nil
-		}
-
-		if err == syscall.EINTR {
+		fd, _, e := syscall.Accept4(listener, syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC)
+		if e == syscall.EINTR {
 			continue
 		}
-
-		if err != nil {
-			return err
+		if e == syscall.EAGAIN || e == syscall.EWOULDBLOCK {
+			return nil
 		}
-
-		client := &Client{
-			fd: fd,
+		if e != nil {
+			return e
 		}
-
-		if err := addEpoll(
-			epfd,
-			fd,
-			syscall.EPOLLIN|syscall.EPOLLRDHUP,
-		); err != nil {
+		c := &Client{fd: fd}
+		if e = ctl(epfd, syscall.EPOLL_CTL_ADD, fd, syscall.EPOLLIN|syscall.EPOLLRDHUP); e != nil {
 			syscall.Close(fd)
 			continue
 		}
-
-		clients[fd] = client
-
-		log.Printf("client connected: fd=%d", fd)
+		clients[fd] = c
+		log.Printf("client connected fd=%d", fd)
 	}
 }
-
-// Process all complete RESP commands currently in the input buffer.
 func processCommands(c *Client) error {
-
 	for len(c.in) > 0 {
-
-		value, consumed, err := core.DecodeOne(c.in)
-
-		if err != nil {
-
-			if errors.Is(err, core.ErrNeedMoreData) {
-				return nil
-			}
-
-			return err
+		v, n, e := core.DecodeOne(c.in)
+		if errors.Is(e, core.ErrNeedMoreData) {
+			return nil
 		}
-
-		if consumed <= 0 || consumed > len(c.in) {
-			return fmt.Errorf("invalid RESP decoder offset")
+		if e != nil {
+			return e
 		}
-
-		elements, ok := value.([]interface{})
+		if n <= 0 || n > len(c.in) {
+			return errors.New("invalid RESP decoder offset")
+		}
+		arr, ok := v.([]interface{})
 		if !ok {
-			return fmt.Errorf("expected RESP array")
+			return errors.New("expected RESP array command")
 		}
-
-		tokens := make([]string, len(elements))
-
-		for i, element := range elements {
-
-			s, ok := element.(string)
+		tokens := make([]string, len(arr))
+		for i, x := range arr {
+			s, ok := x.(string)
 			if !ok {
-				return fmt.Errorf("command argument %d is not a string", i)
+				return fmt.Errorf("command argument %d must be a bulk string", i)
 			}
-
 			tokens[i] = s
 		}
-
 		if len(tokens) == 0 {
-			return fmt.Errorf("empty command")
+			return errors.New("empty command")
 		}
-
-		cmd := &core.RedisCmd{
-			Cmd:  strings.ToUpper(tokens[0]),
-			Args: tokens[1:],
+		cmd := &core.RedisCmd{Cmd: strings.ToUpper(tokens[0]), Args: tokens[1:]}
+		var out bytes.Buffer
+		if e = core.EvalAndRespond(cmd, &out); e != nil {
+			msg := strings.ReplaceAll(strings.ReplaceAll(e.Error(), "\r", " "), "\n", " ")
+			fmt.Fprintf(&out, "-ERR %s\r\n", msg)
 		}
-
-		// The evaluator writes into the client's output buffer.
-		var response bytes.Buffer
-
-		if err := core.AsyncEvalAndRespond(cmd, &response); err != nil {
-			fmt.Fprintf(&response, "-ERR %s\r\n", err.Error())
-		}
-
-		c.out = append(c.out, response.Bytes()...)
-
-		c.in = c.in[consumed:]
+		c.out = append(c.out, out.Bytes()...)
+		c.in = c.in[n:]
 	}
-
 	return nil
 }
-
 func readClient(c *Client) error {
-
-	buf := make([]byte, 4096)
-
+	buf := make([]byte, 16*1024)
 	for {
-
-		n, err := syscall.Read(c.fd, buf)
-
+		n, e := syscall.Read(c.fd, buf)
 		if n > 0 {
 			c.in = append(c.in, buf[:n]...)
 		}
-
-		if err == syscall.EINTR {
+		if e == syscall.EINTR {
 			continue
 		}
-
-		if err == syscall.EAGAIN || err == syscall.EWOULDBLOCK {
+		if e == syscall.EAGAIN || e == syscall.EWOULDBLOCK {
 			break
 		}
-
-		if err != nil {
-			return err
+		if e != nil {
+			return e
 		}
-
 		if n == 0 {
-			return fmt.Errorf("client disconnected")
+			return errors.New("client disconnected")
 		}
 	}
-
-	if len(c.in) > 1024*1024 {
-		return fmt.Errorf("client input exceeds 1 MB")
+	if len(c.in) > 4<<20 {
+		return errors.New("client input exceeds 4 MB")
 	}
-
 	return processCommands(c)
 }
-
 func writeClient(c *Client) error {
-
 	for len(c.out) > 0 {
-
-		n, err := syscall.Write(c.fd, c.out)
-
-		if err == syscall.EINTR {
+		n, e := syscall.Write(c.fd, c.out)
+		if e == syscall.EINTR {
 			continue
 		}
-
-		if err == syscall.EAGAIN || err == syscall.EWOULDBLOCK {
+		if e == syscall.EAGAIN || e == syscall.EWOULDBLOCK {
 			return nil
 		}
-
-		if err != nil {
-			return err
+		if e != nil {
+			return e
 		}
-
 		if n == 0 {
-			return fmt.Errorf("socket write returned zero")
+			return errors.New("socket write returned zero")
 		}
-
 		c.out = c.out[n:]
 	}
-
 	return nil
 }
-
 func closeClient(epfd int, c *Client, clients map[int]*Client) {
-
-	log.Printf("client disconnected: fd=%d", c.fd)
-
-	syscall.EpollCtl(epfd, syscall.EPOLL_CTL_DEL, c.fd, nil)
-	syscall.Close(c.fd)
-
+	_ = ctl(epfd, syscall.EPOLL_CTL_DEL, c.fd, 0)
+	_ = syscall.Close(c.fd)
 	delete(clients, c.fd)
 }
-
-func RunAsyncTCPServer() {
-
-	stopCleanup := core.StartCleanup(time.Second)
-	defer stopCleanup()
-
-	listener, err := createListener()
-	if err != nil {
-		log.Fatalf("failed to create listener: %v", err)
+func RunAsyncTCPServer() error {
+	if e := core.DB.SetMaxMemory(config.MaxMemory); e != nil {
+		return e
+	}
+	stop := core.StartCleanup(time.Second)
+	defer stop()
+	listener, e := createListener()
+	if e != nil {
+		return fmt.Errorf("listen: %w", e)
 	}
 	defer syscall.Close(listener)
-
-	epfd, err := syscall.EpollCreate1(syscall.EPOLL_CLOEXEC)
-	if err != nil {
-		log.Fatalf("failed to create epoll: %v", err)
+	epfd, e := syscall.EpollCreate1(syscall.EPOLL_CLOEXEC)
+	if e != nil {
+		return e
 	}
 	defer syscall.Close(epfd)
-
-	if err := addEpoll(epfd, listener, syscall.EPOLLIN); err != nil {
-		log.Fatalf("failed to register listener: %v", err)
+	if e = ctl(epfd, syscall.EPOLL_CTL_ADD, listener, syscall.EPOLLIN); e != nil {
+		return e
 	}
-
-	clients := make(map[int]*Client)
-
-	log.Printf(
-		"epoll server listening on %s",
-		net.JoinHostPort(config.Host, strconv.Itoa(config.Port)),
-	)
-
+	clients := map[int]*Client{}
+	log.Printf("listening on %s:%s", config.Host, strconv.Itoa(config.Port))
 	events := make([]syscall.EpollEvent, 128)
-
 	for {
-
-		n, err := syscall.EpollWait(epfd, events, -1)
-
-		if err == syscall.EINTR {
+		n, e := syscall.EpollWait(epfd, events, -1)
+		if e == syscall.EINTR {
 			continue
 		}
-
-		if err != nil {
-			log.Printf("epoll wait error: %v", err)
-			continue
+		if e != nil {
+			return e
 		}
-
 		for i := 0; i < n; i++ {
-
-			fd := int(events[i].Fd)
-			flags := events[i].Events
-
-			// New connection available.
+			fd, flags := int(events[i].Fd), events[i].Events
 			if fd == listener {
-
-				if err := acceptClients(epfd, listener, clients); err != nil {
-					log.Printf("accept error: %v", err)
+				if e = acceptClients(epfd, listener, clients); e != nil {
+					log.Printf("accept: %v", e)
 				}
-
 				continue
 			}
-
-			c, exists := clients[fd]
-			if !exists {
+			c := clients[fd]
+			if c == nil {
 				continue
 			}
-
 			failed := false
-
 			if flags&syscall.EPOLLIN != 0 {
-
-				if err := readClient(c); err != nil {
-					log.Printf("read error: %v", err)
+				if e = readClient(c); e != nil {
 					failed = true
 				}
 			}
-
 			if !failed && flags&syscall.EPOLLOUT != 0 {
-
-				if err := writeClient(c); err != nil {
-					log.Printf("write error: %v", err)
+				if e = writeClient(c); e != nil {
 					failed = true
 				}
 			}
-
-			if !failed && flags&(syscall.EPOLLERR|syscall.EPOLLHUP|syscall.EPOLLRDHUP) != 0 {
+			if flags&(syscall.EPOLLERR|syscall.EPOLLHUP|syscall.EPOLLRDHUP) != 0 {
+				if len(c.out) > 0 {
+					_ = writeClient(c)
+				}
 				failed = true
 			}
-
 			if failed {
 				closeClient(epfd, c, clients)
 				continue
 			}
-
-			if err := modifyEpoll(epfd, c); err != nil {
-				log.Printf("epoll modification error: %v", err)
+			if e = updateClient(epfd, c); e != nil {
 				closeClient(epfd, c, clients)
 			}
 		}
