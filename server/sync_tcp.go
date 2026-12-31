@@ -44,14 +44,14 @@ func respondError(err error, c net.Conn) {
 
 func respond(cmd *core.RedisCmd, c net.Conn) {
 
-	err := core.EvalAndRespond(cmd, c)
+	err := core.SyncEvalAndRespond(cmd, c)
 
 	if err != nil {
 		respondError(err, c)
 	}
 }
 
-func RunTCPServer() {
+func RunSyncTCPServer() {
 
 	address := net.JoinHostPort(
 		config.Host,
